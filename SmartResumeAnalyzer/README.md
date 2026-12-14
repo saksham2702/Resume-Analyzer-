@@ -1,32 +1,45 @@
 # CareerFit
 
-CareerFit is a static HTML/CSS/JavaScript frontend with a Core Java HTTP service. The existing console application remains available separately; the HTTP server uses the same resume-matching classes.
+CareerFit keeps its existing HTML/CSS/JavaScript frontend and serves it from a small Javalin API. The backend uses Core Java and Maven; account and application data stay temporarily in server memory and are cleared when the process stops. There is no MySQL or JDBC implementation in this phase.
 
 ## Run locally
 
-1. Install JDK 11 or newer and ensure `java` and `javac` are on `PATH`.
-2. From the `SmartResumeAnalyzer` directory, run `start-careerfit.bat`.
-3. Open `http://127.0.0.1:8080/` in your browser. The server serves the frontend and API on the same origin.
-4. Use the existing demo sign-in or registration form to open the workspace. These forms remain a frontend-only demo and do not send credentials to Java.
-5. Save a resume, then use Resume Analyzer or Job Matcher. Match History reports are saved to browser Local Storage when you choose **Save Report**.
-6. Press Ctrl+C in the server window to stop it.
+1. Install JDK 17 or newer and Apache Maven.
+2. From the `SmartResumeAnalyzer` directory, run `start-careerfit.bat`, or run `mvn -f backend/pom.xml compile exec:java`.
+3. Open `http://127.0.0.1:8080/`.
+4. Register, then sign in. The backend sets an HttpOnly cookie; the frontend does not keep credentials or a fake browser session.
+5. Account records, resumes, jobs, reports, and server sessions are temporary and are cleared when the Java process restarts.
 
-Set `CAREERFIT_PORT` before running the batch file to use another port.
+Set `CAREERFIT_PORT` to choose another listening port.
 
-## HTTP API
+## REST endpoints
 
-The server binds to loopback only. It supports:
+Data endpoints require a signed-in user except registration and login. Request and response bodies use JSON; errors have the form `{"error":"..."}`.
 
-| Method | Endpoint | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/health` | Check server availability |
-| `POST` | `/api/resumes/analyze` | Return recognized skills from resume content |
-| `POST` | `/api/matches` | Extract resume/job skills and return matched/missing skills and the calculated percentage |
+| Method | Endpoint | Success | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/api/auth/register` | `201` | Create an account with name, email, password |
+| `POST` | `/api/auth/login` | `200` | Verify credentials and set an HttpOnly cookie |
+| `GET` | `/api/auth/me` | `200` | Return the signed-in user |
+| `POST` | `/api/auth/logout` | `204` | End the in-memory session |
+| `POST` | `/api/resumes` | `201` | Save a resume (`title`, `content`) |
+| `GET` | `/api/resumes` | `200` | List the signed-in user's resumes |
+| `GET` | `/api/resumes/{id}` | `200` | Read a resume |
+| `PUT` | `/api/resumes/{id}` | `200` | Update a resume |
+| `DELETE` | `/api/resumes/{id}` | `204` | Delete a resume |
+| `POST` | `/api/resumes/analyze` | `200` | Extract recognized skills (`content`, optional `id`, `title`) |
+| `POST` | `/api/jobs` | `201` | Save a job (`title`, `description`, optional `requiredSkills`) |
+| `GET` | `/api/jobs` | `200` | List the signed-in user's jobs |
+| `GET` | `/api/jobs/{id}` | `200` | Read a job |
+| `POST` | `/api/match` | `200` | Compare `resumeId` with `jobTitle`, `jobDescription`, and optional `companyName` |
+| `POST` | `/api/reports` | `201` | Save a comparison report by `id` for history |
+| `GET` | `/api/reports` | `200` | List saved reports |
+| `GET` | `/api/reports/{id}` | `200` | Read a saved report |
 
-JSON request bodies use string values. The match endpoint receives `resumeId`, `resumeTitle`, `resumeContent`, `jobTitle`, `companyName`, and `jobDescription`. If the frontend is served from another local HTTP port, set `window.CAREERFIT_API_BASE_URL` before `js/api.js` loads; local HTTP origins are permitted by CORS.
+`GET /api/health` is also available without authentication. The report-save and resume-analysis routes are retained to support the existing dashboard workflow.
 
-## Storage and limitations
+## Backend and persistence status
 
-Resume details and explicitly saved match reports live in the current browser's Local Storage and remain after refresh. Java does not retain resume text or reports after responding. Browser data is local to that browser/profile and is not synchronized or protected by server authentication. Login and registration remain separate demo-only flows; passwords are not sent to or stored by the Java server.
+The backend is intentionally kept in `backend/Main.java` plus the `User`, `Resume`, `Job`, `MatchReport`, and `ResumeMatcher` model/matching files. `ResumeMatcher` retains the existing skill-set comparison algorithm. Skill extraction recognizes the existing built-in vocabulary; skills outside it are not included.
 
-Skill extraction uses a small built-in vocabulary, so skills outside that list are not included in the comparison. The percentage is calculated from recognized job-description skills only.
+Registration, login, resumes, jobs, reports, and sessions use temporary server memory. They are lost when the process restarts and are not database-backed. `database/careerfit.sql` is intentionally empty; no schema or database operations are part of this phase.

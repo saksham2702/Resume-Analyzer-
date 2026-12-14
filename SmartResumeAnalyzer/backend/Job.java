@@ -64,9 +64,4 @@ public class Job {
         }
         requiredSkills.add(skill.trim().toLowerCase(Locale.ROOT));
     }
-
-    @Override
-    public String toString() {
-        return "ID: " + id + " | " + title + " - " + description;
-    }
 }

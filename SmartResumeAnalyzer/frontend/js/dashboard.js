@@ -15,8 +15,8 @@ const routeTitles = {
   dashboard: ["Your Workspace", "Everything you need to understand your resume and explore career opportunities."],
   "resume-analyzer": ["Resume Analyzer", "Write or paste your resume below to review and analyze your professional profile."],
   "job-matcher": ["Job Matcher", "Compare your resume with a job description to understand how closely your profile matches the requirements."],
-  "my-resumes": ["My Resumes", "Review and manage the resumes you have saved."],
-  "match-history": ["Match History", "Review your previous job comparisons."],
+  "my-resumes": ["My Resumes", "Review resumes stored temporarily by the Java server."],
+  "match-history": ["Match History", "Review reports saved temporarily by the Java server."],
   profile: ["Profile", "Manage your personal and account details."],
   settings: ["Settings", "Manage your account preferences."]
 };
@@ -140,10 +140,10 @@ function renderDashboard() {
       <p class="dashboard-kicker">CareerFit <span aria-hidden="true">/</span> Workspace</p>
       <h1 id="dashboard-title">Your Workspace</h1>
       <p class="dashboard-subtitle">Everything you need to understand your resume and explore career opportunities.</p>
-      <p class="welcome-line">Welcome back<span data-user-name></span></p>
+      <p class="welcome-line">Welcome to your CareerFit workspace</p>
     </section>
     <section class="stats-grid" aria-label="Account statistics">
-      ${stats.map(([label, key, symbol]) => `<article class="stat-card stat-card-${key}"><div class="stat-card-top"><span class="stat-label">${label}</span><span class="stat-icon" aria-hidden="true">${icon(symbol)}</span></div><strong class="stat-value" data-stat="${key}">--</strong><span class="stat-footnote">From your account</span></article>`).join("")}
+      ${stats.map(([label, key, symbol]) => `<article class="stat-card stat-card-${key}"><div class="stat-card-top"><span class="stat-label">${label}</span><span class="stat-icon" aria-hidden="true">${icon(symbol)}</span></div><strong class="stat-value" data-stat="${key}">--</strong><span class="stat-footnote">Temporary server data</span></article>`).join("")}
     </section>
     <p class="form-status" data-dashboard-status role="status" aria-live="polite"></p>
     <div class="dashboard-lower-grid">
@@ -366,7 +366,7 @@ You can write your resume in any structure you prefer.`;
     <div class="editor-layout">
       <section class="panel form-panel document-panel" aria-labelledby="resume-editor-title">
         <h2 id="resume-editor-title">${draft.id ? "Edit Resume" : "Your Resume"}</h2>
-        <p>Your resume is saved in this browser and sent to Java only when you choose Analyze or Compare.</p>
+        <p>Resumes are held in temporary Java server memory until restart. Analyze sends the resume text to the backend for skill extraction.</p>
         <form data-resume-form novalidate>
           <div class="form-field">
             <label for="resume-title">Resume Title</label>
@@ -394,7 +394,7 @@ function renderJobMatcher() {
     <div class="editor-layout">
       <section class="panel form-panel document-panel" aria-labelledby="comparison-title">
         <h2 id="comparison-title">Compare your profile</h2>
-        <p>Select one of your saved resumes and enter the job details.</p>
+        <p>Select a saved resume and enter the job details.</p>
         <form data-match-form novalidate>
           <div class="form-field">
             <label for="match-resume">Resume</label>
@@ -439,7 +439,7 @@ Include:
 function renderMyResumes() {
   return `${pageHeading("my-resumes")}
     <div class="table-toolbar">
-      <p>Saved resume text is stored in this browser.</p>
+      <p>Resumes are held in temporary Java server memory and clear when the server restarts.</p>
       <a class="button" href="#resume-analyzer" data-new-resume>Create Resume ${icon("arrow")}</a>
     </div>
     <p class="form-status" data-resume-list-status role="status" aria-live="polite"></p>
@@ -455,6 +455,7 @@ function renderMyResumes() {
 
 function renderMatchHistory() {
   return `${pageHeading("match-history")}
+    <p class="field-note">Reports are held in temporary Java server memory and clear when the server restarts.</p>
     <section class="panel" aria-label="Job comparison history">
       <div class="table-wrap">
         <table class="data-table">
@@ -747,18 +748,14 @@ menuToggle.addEventListener("click", () => {
 
 sidebarScrim.addEventListener("click", closeMobileSidebar);
 
-document.querySelector("[data-logout]").addEventListener("click", (event) => {
+document.querySelector("[data-logout]").addEventListener("click", async (event) => {
   event.preventDefault();
-
+  sessionStatus.textContent = "Signing out...";
   try {
-    window.CareerFitDemoSession.clear();
+    await window.CareerFitService.logout();
     window.location.assign("login.html");
   } catch (error) {
-    if (!window.CareerFitDemoSession.isStorageError(error)) {
-      throw error;
-    }
-
-    sessionStatus.textContent = "The demo session could not be cleared because browser storage is unavailable.";
+    sessionStatus.textContent = `Sign out failed: ${error.message}`;
   }
 });
 
@@ -909,7 +906,7 @@ async function saveCurrentMatchReport() {
     }
     await window.CareerFitService.saveMatchReport(currentMatchReport);
     status.classList.remove("is-error");
-    status.textContent = "Report saved to Match History.";
+    status.textContent = "Report saved to temporary server memory.";
   } catch (error) {
     displayError(status, error, "Could not save the report.");
   }
@@ -987,7 +984,7 @@ async function submitResume(action) {
         throw new TypeError("The save service did not return a saved resume.");
       }
       resumeDraft = { ...payload, ...saved };
-      status.textContent = "Resume saved.";
+      status.textContent = "Resume saved to temporary server memory.";
     } else {
       const result = await window.CareerFitService.analyzeResume(payload);
       showResults(resultContainer, result && result.results ? result.results : result, [
@@ -1295,19 +1292,16 @@ function renderMatchingResults(container, result) {
   container.append(actions, actionStatus);
 }
 
-try {
-  if (window.CareerFitDemoSession.get()) {
-    renderRoute();
-  } else {
+pageContent.textContent = "Checking your sign-in...";
+window.CareerFitService.getCurrentUser().then(() => {
+  renderRoute();
+}).catch((error) => {
+  if (error.status === 401) {
     window.location.replace("login.html");
+  } else {
+    pageContent.textContent = `Could not verify your sign-in: ${error.message}`;
   }
-} catch (error) {
-  if (!window.CareerFitDemoSession.isStorageError(error)) {
-    throw error;
-  }
-
-  pageContent.textContent = "Browser storage is unavailable. The dashboard demo session cannot be checked.";
-}
+});
 
 window.CareerFitDashboard = {
   setDashboardData(data) {

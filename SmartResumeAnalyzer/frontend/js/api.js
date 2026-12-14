@@ -10,6 +10,7 @@ window.CareerFitApi = {
     const url = new URL(path.replace(/^\/+/, ""), `${baseUrl.replace(/\/+$/, "")}/`);
     const response = await fetch(url, {
       ...options,
+      credentials: "include",
       headers: {
         Accept: "application/json",
         ...(options && options.headers)
@@ -28,7 +29,9 @@ window.CareerFitApi = {
           throw error;
         }
       }
-      throw new Error(message);
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
     }
 
     if (response.status === 204) {

@@ -1,23 +1,30 @@
--import java.util.Locale;
+import java.util.Locale;
+import java.util.UUID;
 
 public class User {
+    private final String id;
     private String name;
     private final String email;
-    private String password;
 
-    public User(String name, String email, String password) {
+    public User(String name, String email) {
+        this(UUID.randomUUID().toString(), name, email);
+    }
+
+    public User(String id, String name, String email) {
+        if (id == null || id.trim().isEmpty()) {
+            throw new IllegalArgumentException("User ID cannot be empty.");
+        }
+        this.id = id.trim();
         setName(name);
-
         if (email == null || email.trim().isEmpty()
                 || !email.contains("@") || email.lastIndexOf('.') < email.indexOf('@') + 2) {
             throw new IllegalArgumentException("Enter a valid email address.");
         }
-        if (password == null || password.trim().isEmpty()) {
-            throw new IllegalArgumentException("Password cannot be empty.");
-        }
-
         this.email = email.trim().toLowerCase(Locale.ROOT);
-        this.password = password;
+    }
+
+    public String getId() {
+        return id;
     }
 
     public String getName() {
@@ -33,16 +40,5 @@ public class User {
 
     public String getEmail() {
         return email;
-    }
-
-    public boolean passwordMatches(String enteredPassword) {
-        return password.equals(enteredPassword);
-    }
-
-    public void setPassword(String password) {
-        if (password == null || password.trim().isEmpty()) {
-            throw new IllegalArgumentException("Password cannot be empty.");
-        }
-        this.password = password;
     }
 }

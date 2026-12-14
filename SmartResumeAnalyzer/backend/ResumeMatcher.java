@@ -19,18 +19,10 @@ public class ResumeMatcher {
             }
         }
 
-        double percentage = 0.0;
-        if (!requiredSkills.isEmpty()) {
-            percentage = matchedSkills.size() * 100.0 / requiredSkills.size();
-        }
-
-        return new MatchReport(
-                resume.getOwnerEmail(),
-                resume.getFullName(),
-                job.getTitle(),
-                percentage,
-                matchedSkills,
-                missingSkills
-        );
+        double percentage = requiredSkills.isEmpty()
+                ? 0.0
+                : matchedSkills.size() * 100.0 / requiredSkills.size();
+        return new MatchReport(resume.getOwnerEmail(), resume.getFullName(), job.getTitle(),
+                percentage, matchedSkills, missingSkills);
     }
 }

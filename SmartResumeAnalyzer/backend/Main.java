@@ -1,266 +1,613 @@
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
+import io.javalin.Javalin;
+import io.javalin.config.JavalinConfig;
+import io.javalin.http.Context;
+import io.javalin.http.staticfiles.Location;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
-import java.util.Scanner;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Pattern;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
-public class Main {
-    public static void main(String[] args) {
-        Scanner scanner = new Scanner(System.in);
-        DataStorage dataStorage = new DataStorage();
+public final class Main {
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String SESSION_COOKIE = "CAREERFIT_SESSION";
+    private static final int PASSWORD_ITERATIONS = 120_000;
+    private static final long SESSION_LIFETIME_SECONDS = 12 * 60 * 60;
+    private static final String[] SKILLS = {
+        "Agile", "AWS", "Azure", "Bash", "C#", "C++", "CSS", "Communication",
+        "Cybersecurity", "Data Analysis", "Data Analytics", "Docker", "Excel",
+        "Express", "Figma", "Git", "GitHub", "GCP", "HTML", "Java", "JavaScript",
+        "Kubernetes", "Linux", "Machine Learning", "MongoDB", "MySQL", "Networking",
+        "Node.js", "PostgreSQL", "Problem Solving", "Project Management", "Python",
+        "React", "REST API", "Spring Boot", "SQL", "TensorFlow", "Testing",
+        "TypeScript", "UI/UX"
+    };
+    private static final Map<String, Pattern> SKILL_PATTERNS = createSkillPatterns();
 
-        System.out.println("Smart Resume Analyzer and Job Matcher");
-        runMainMenu(scanner, dataStorage);
+    private static final ConcurrentMap<String, User> USERS = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<String, String> PASSWORDS = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<String, Session> SESSIONS = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<String, ConcurrentMap<String, Resume>> RESUMES =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentMap<String, ConcurrentMap<String, Job>> JOBS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentMap<String, MatchReport> REPORTS = new ConcurrentHashMap<>();
 
-        scanner.close();
-        System.out.println("Goodbye!");
+    private Main() {
     }
 
-    private static void runMainMenu(Scanner scanner, DataStorage dataStorage) {
-        boolean running = true;
+    public static void main(String[] args) throws IOException {
+        Path frontendRoot = findFrontendRoot();
+        int port = configuredPort();
 
-        while (running) {
-            System.out.println("\nMain Menu");
-            System.out.println("1. Register");
-            System.out.println("2. Log in");
-            System.out.println("0. Exit");
-            System.out.print("Choose an option: ");
-            String choice = scanner.nextLine().trim();
+        Javalin.create(config -> {
+            config.jetty.host = "127.0.0.1";
+            config.jetty.port = port;
+            config.staticFiles.add(frontendRoot.toString(), Location.EXTERNAL);
+            configureCors(config);
+            configureErrors(config);
+            config.routes.get("/api/health", context ->
+                    respond(context, 200, Map.of("status", "ok")));
+            registerRoutes(config);
+        }).start();
 
-            switch (choice) {
-                case "1":
-                    register(scanner, dataStorage);
-                    break;
-                case "2":
-                    User user = logIn(scanner, dataStorage);
-                    if (user != null) {
-                        runUserMenu(scanner, dataStorage, user);
-                    }
-                    break;
-                case "0":
-                    running = false;
-                    break;
-                default:
-                    System.out.println("Please choose 1, 2, or 0.");
+        System.out.println("CareerFit Javalin server ready at http://127.0.0.1:" + port + "/");
+        System.out.println("Serving frontend from " + frontendRoot);
+        System.out.println("Account and application data are temporary and reset when the server stops.");
+    }
+
+    private static void registerRoutes(JavalinConfig config) {
+        config.routes.post("/api/auth/register", Main::register);
+        config.routes.post("/api/auth/login", Main::login);
+        config.routes.get("/api/auth/me", context ->
+                respond(context, 200, object("user", userResponse(currentUser(context)))));
+        config.routes.post("/api/auth/logout", context -> {
+            String token = context.cookie(SESSION_COOKIE);
+            if (token != null) {
+                SESSIONS.remove(token);
             }
-        }
-    }
+            context.header("Set-Cookie", SESSION_COOKIE
+                    + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+            context.status(204);
+        });
 
-    private static void register(Scanner scanner, DataStorage dataStorage) {
-        System.out.println("\nCreate an account");
-        String name = readRequiredLine(scanner, "Name: ");
-        String email = readRequiredLine(scanner, "Email: ");
-        String password = readRequiredLine(scanner, "Password: ");
-
-        try {
-            User newUser = new User(name, email, password);
-            if (dataStorage.registerUser(newUser)) {
-                System.out.println("Registration successful. You can now log in.");
-            } else {
-                System.out.println("An account with that email already exists.");
+        config.routes.post("/api/resumes", context -> {
+            User user = currentUser(context);
+            JsonObject body = readObject(context);
+            Resume resume = saveResume(user, null,
+                    requiredString(body, "title"), requiredString(body, "content"));
+            respond(context, 201, object("resume", resumeResponse(resume)));
+        });
+        config.routes.get("/api/resumes", context -> {
+            User user = currentUser(context);
+            List<Resume> resumes = new ArrayList<>(ownerResumes(user).values());
+            resumes.sort(Comparator.comparing(Resume::getUpdatedAt).reversed());
+            List<Map<String, Object>> results = new ArrayList<>();
+            for (Resume resume : resumes) {
+                results.add(resumeResponse(resume));
             }
-        } catch (IllegalArgumentException exception) {
-            System.out.println("Could not register: " + exception.getMessage());
-        }
+            respond(context, 200, object("resumes", results));
+        });
+        config.routes.get("/api/resumes/{id}", context -> {
+            Resume resume = findResume(currentUser(context), context.pathParam("id"));
+            respond(context, 200, object("resume", resumeResponse(resume)));
+        });
+        config.routes.put("/api/resumes/{id}", context -> {
+            User user = currentUser(context);
+            JsonObject body = readObject(context);
+            Resume resume = saveResume(user, context.pathParam("id"),
+                    requiredString(body, "title"), requiredString(body, "content"));
+            respond(context, 200, object("resume", resumeResponse(resume)));
+        });
+        config.routes.delete("/api/resumes/{id}", context -> {
+            User user = currentUser(context);
+            if (ownerResumes(user).remove(context.pathParam("id")) == null) {
+                throw new ApiError(404, "The requested resume was not found.");
+            }
+            context.status(204);
+        });
+        config.routes.post("/api/resumes/analyze", context -> {
+            User user = currentUser(context);
+            JsonObject body = readObject(context);
+            String content = requiredString(body, "content");
+            List<String> skills = extractSkills(content);
+            String id = optionalString(body, "id");
+            if (!id.isEmpty()) {
+                Resume resume = findResume(user, id);
+                if (!resume.getContent().equals(content)) {
+                    throw new ApiError(409, "Save the changed resume before analyzing it.");
+                }
+                resume.recordAnalysis();
+            }
+            Map<String, Object> result = object("extractedSkills", skills);
+            String title = optionalString(body, "title");
+            if (!title.isEmpty()) {
+                result.put("title", title.trim());
+            }
+            respond(context, 200, result);
+        });
+
+        config.routes.post("/api/jobs", context -> {
+            User user = currentUser(context);
+            JsonObject body = readObject(context);
+            String title = requiredString(body, "title").trim();
+            String description = requiredString(body, "description");
+            List<String> skills = optionalStringList(body, "requiredSkills");
+            if (skills.isEmpty()) {
+                skills = extractSkills(description);
+            }
+            if (skills.isEmpty()) {
+                throw new ApiError(422,
+                        "No required skills were provided or recognized in the job description.");
+            }
+            Job job = new Job(UUID.randomUUID().toString(), title, description, new HashSet<>(skills));
+            ownerJobs(user).put(job.getId(), job);
+            respond(context, 201, object("job", jobResponse(job)));
+        });
+        config.routes.get("/api/jobs", context -> {
+            User user = currentUser(context);
+            List<Job> jobs = new ArrayList<>(ownerJobs(user).values());
+            jobs.sort(Comparator.comparing(Job::getTitle, String.CASE_INSENSITIVE_ORDER));
+            List<Map<String, Object>> results = new ArrayList<>();
+            for (Job job : jobs) {
+                results.add(jobResponse(job));
+            }
+            respond(context, 200, object("jobs", results));
+        });
+        config.routes.get("/api/jobs/{id}", context -> {
+            Job job = ownerJobs(currentUser(context)).get(context.pathParam("id"));
+            if (job == null) {
+                throw new ApiError(404, "The requested job was not found.");
+            }
+            respond(context, 200, object("job", jobResponse(job)));
+        });
+
+        config.routes.post("/api/match", context -> compare(currentUser(context), context));
+        config.routes.post("/api/reports", context -> {
+            User user = currentUser(context);
+            String id = requiredString(readObject(context), "id").trim();
+            MatchReport report = findReport(user, id);
+            report.setSaved(true);
+            respond(context, 201, object("report", reportResponse(report)));
+        });
+        config.routes.get("/api/reports", context -> {
+            User user = currentUser(context);
+            List<MatchReport> reports = new ArrayList<>();
+            for (MatchReport report : REPORTS.values()) {
+                if (report.isSaved() && sameEmail(report.getOwnerEmail(), user.getEmail())) {
+                    reports.add(report);
+                }
+            }
+            reports.sort(Comparator.comparing(MatchReport::getComparedAt).reversed());
+            List<Map<String, Object>> results = new ArrayList<>();
+            for (MatchReport report : reports) {
+                results.add(reportResponse(report));
+            }
+            respond(context, 200, object("reports", results));
+        });
+        config.routes.get("/api/reports/{id}", context -> {
+            MatchReport report = findReport(currentUser(context), context.pathParam("id"));
+            if (!report.isSaved()) {
+                throw new ApiError(404, "The requested report was not found.");
+            }
+            respond(context, 200, object("report", reportResponse(report)));
+        });
     }
 
-    private static User logIn(Scanner scanner, DataStorage dataStorage) {
-        System.out.println("\nLog in");
-        String email = readRequiredLine(scanner, "Email: ");
-        String password = readRequiredLine(scanner, "Password: ");
+    private static void register(Context context) {
+        JsonObject body = readObject(context);
+        User user = new User(requiredString(body, "name"), requiredString(body, "email"));
+        String password = requiredString(body, "password");
+        if (password.length() < 8) {
+            throw new ApiError(400, "Password must contain at least 8 characters.");
+        }
+        String email = user.getEmail();
+        byte[] salt = new byte[16];
+        RANDOM.nextBytes(salt);
+        String credential = Base64.getEncoder().encodeToString(salt)
+                + "." + hashPassword(password, salt);
+        if (USERS.putIfAbsent(email, user) != null) {
+            throw new ApiError(409, "An account with that email already exists.");
+        }
+        PASSWORDS.put(email, credential);
+        respond(context, 201, object("user", userResponse(user)));
+    }
 
-        User user = dataStorage.logIn(email, password);
+    private static void login(Context context) {
+        JsonObject body = readObject(context);
+        String email = requiredString(body, "email").trim().toLowerCase(Locale.ROOT);
+        String password = requiredString(body, "password");
+        User user = USERS.get(email);
+        String credential = PASSWORDS.get(email);
+        if (user == null || credential == null || !passwordMatches(password, credential)) {
+            throw new ApiError(401, "Email or password is incorrect.");
+        }
+        byte[] tokenBytes = new byte[32];
+        RANDOM.nextBytes(tokenBytes);
+        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
+        SESSIONS.put(token, new Session(email, Instant.now().plusSeconds(SESSION_LIFETIME_SECONDS)));
+        context.header("Set-Cookie", SESSION_COOKIE + "=" + token
+                + "; Path=/; Max-Age=" + SESSION_LIFETIME_SECONDS + "; HttpOnly; SameSite=Lax");
+        respond(context, 200, object("user", userResponse(user)));
+    }
+
+    private static void compare(User user, Context context) {
+        JsonObject body = readObject(context);
+        String resumeId = requiredString(body, "resumeId").trim();
+        String jobTitle = requiredString(body, "jobTitle").trim();
+        String companyName = optionalString(body, "companyName").trim();
+        String description = requiredString(body, "jobDescription");
+        Resume resume = findResume(user, resumeId);
+        List<String> skills = extractSkills(description);
+        if (skills.isEmpty()) {
+            throw new ApiError(422, "No recognized skills were found in the job description.");
+        }
+        Job job = new Job(UUID.randomUUID().toString(), jobTitle, description, new HashSet<>(skills));
+        MatchReport comparison = new ResumeMatcher().compare(resume, job);
+        MatchReport report = new MatchReport(
+                UUID.randomUUID().toString(), resume.getId(), user.getEmail(),
+                resume.getTitle(), job.getTitle(), companyName,
+                comparison.getMatchingPercentage(),
+                comparison.getMatchedSkills(), comparison.getMissingSkills());
+        REPORTS.put(report.getId(), report);
+        respond(context, 200, reportResponse(report));
+    }
+
+    private static Resume saveResume(User user, String id, String title, String content) {
+        ConcurrentMap<String, Resume> resumes = ownerResumes(user);
+        if (id == null) {
+            String now = Instant.now().toString();
+            Resume resume = new Resume(UUID.randomUUID().toString(), user.getEmail(),
+                    title.trim(), content, new HashSet<>(extractSkills(content)), now, now, 0, null);
+            resumes.put(resume.getId(), resume);
+            return resume;
+        }
+        Resume resume = findResume(user, id);
+        boolean contentChanged = !resume.getContent().equals(content);
+        resume.setTitle(title.trim());
+        resume.setContent(content);
+        resume.setSkills(new HashSet<>(extractSkills(content)));
+        if (contentChanged) {
+            resume.resetAnalysis();
+        }
+        return resume;
+    }
+
+    private static Resume findResume(User user, String id) {
+        Resume resume = ownerResumes(user).get(id);
+        if (resume == null) {
+            throw new ApiError(404, "The requested resume was not found.");
+        }
+        return resume;
+    }
+
+    private static MatchReport findReport(User user, String id) {
+        MatchReport report = REPORTS.get(id);
+        if (report == null || !sameEmail(report.getOwnerEmail(), user.getEmail())) {
+            throw new ApiError(404, "The requested report was not found.");
+        }
+        return report;
+    }
+
+    private static User currentUser(Context context) {
+        String token = context.cookie(SESSION_COOKIE);
+        Session session = token == null ? null : SESSIONS.get(token);
+        if (session == null || !Instant.now().isBefore(session.expiresAt)) {
+            if (token != null) {
+                SESSIONS.remove(token);
+            }
+            throw new ApiError(401, "Sign in to continue.");
+        }
+        User user = USERS.get(session.email);
         if (user == null) {
-            System.out.println("Email or password is incorrect.");
-        } else {
-            System.out.println("Welcome, " + user.getName() + "!");
+            SESSIONS.remove(token);
+            throw new ApiError(401, "The signed-in account is no longer available.");
         }
         return user;
     }
 
-    private static void runUserMenu(Scanner scanner, DataStorage dataStorage, User user) {
-        boolean loggedIn = true;
+    private static ConcurrentMap<String, Resume> ownerResumes(User user) {
+        return RESUMES.computeIfAbsent(user.getEmail(), key -> new ConcurrentHashMap<>());
+    }
 
-        while (loggedIn) {
-            System.out.println("\nUser Menu");
-            System.out.println("1. Add or update resume details");
-            System.out.println("2. Add resume skills");
-            System.out.println("3. Add a job");
-            System.out.println("4. Display available jobs");
-            System.out.println("5. Match resume with a job");
-            System.out.println("6. View previous reports");
-            System.out.println("0. Log out");
-            System.out.print("Choose an option: ");
-            String choice = scanner.nextLine().trim();
+    private static ConcurrentMap<String, Job> ownerJobs(User user) {
+        return JOBS.computeIfAbsent(user.getEmail(), key -> new ConcurrentHashMap<>());
+    }
 
-            switch (choice) {
-                case "1":
-                    addOrUpdateResume(scanner, dataStorage, user);
-                    break;
-                case "2":
-                    addResumeSkills(scanner, dataStorage, user);
-                    break;
-                case "3":
-                    addJob(scanner, dataStorage);
-                    break;
-                case "4":
-                    displayJobs(dataStorage);
-                    break;
-                case "5":
-                    matchResume(scanner, dataStorage, user);
-                    break;
-                case "6":
-                    displayPreviousReports(dataStorage, user);
-                    break;
-                case "0":
-                    loggedIn = false;
-                    System.out.println("You have logged out.");
-                    break;
-                default:
-                    System.out.println("Please choose a number from the menu.");
+    private static Map<String, Object> userResponse(User user) {
+        return object("id", user.getId(), "name", user.getName(), "email", user.getEmail());
+    }
+
+    private static Map<String, Object> resumeResponse(Resume resume) {
+        return object("id", resume.getId(), "title", resume.getTitle(),
+                "content", resume.getContent(), "skills", displaySkills(resume.getSkills()),
+                "createdAt", resume.getCreatedAt(), "updatedAt", resume.getUpdatedAt(),
+                "analysisCount", resume.getAnalysisCount(), "analyzedAt", resume.getAnalyzedAt());
+    }
+
+    private static Map<String, Object> jobResponse(Job job) {
+        return object("id", job.getId(), "title", job.getTitle(),
+                "description", job.getDescription(),
+                "requiredSkills", displaySkills(job.getRequiredSkills()));
+    }
+
+    private static Map<String, Object> reportResponse(MatchReport report) {
+        List<String> matched = displaySkills(report.getMatchedSkills());
+        List<String> missing = displaySkills(report.getMissingSkills());
+        Map<String, Object> results = object(
+                "overallMatchPercentage", report.getMatchingPercentage(),
+                "matchedSkills", matched,
+                "missingSkills", missing,
+                "totalRequiredSkills", matched.size() + missing.size(),
+                "matchedSkillsCount", matched.size(),
+                "missingSkillsCount", missing.size());
+        return object("id", report.getId(), "resumeId", report.getResumeId(),
+                "resumeTitle", report.getResumeName(), "jobTitle", report.getJobTitle(),
+                "companyName", report.getCompanyName(), "comparedAt", report.getComparedAt(),
+                "overallMatchPercentage", report.getMatchingPercentage(),
+                "matchedSkills", matched, "missingSkills", missing, "results", results,
+                "savedAt", report.isSaved() ? report.getComparedAt() : null);
+    }
+
+    private static JsonObject readObject(Context context) {
+        try {
+            JsonElement value = JsonParser.parseString(context.body());
+            if (!value.isJsonObject()) {
+                throw new ApiError(400, "The request body must be a JSON object.");
             }
+            return value.getAsJsonObject();
+        } catch (JsonParseException exception) {
+            throw new ApiError(400, "The request body must contain valid JSON.");
         }
     }
 
-    private static void addOrUpdateResume(Scanner scanner, DataStorage dataStorage, User user) {
-        Resume resume = dataStorage.getResume(user.getEmail());
+    private static String requiredString(JsonObject body, String key) {
+        JsonElement value = body.get(key);
+        if (value == null || value.isJsonNull() || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive().isString() || value.getAsString().trim().isEmpty()) {
+            throw new ApiError(400, "The " + key + " field is required.");
+        }
+        return value.getAsString();
+    }
 
-        System.out.println("\nAdd or update resume details");
-        String fullName = readRequiredLine(scanner, "Resume name: ");
-        String summary = readRequiredLine(scanner, "Resume summary: ");
+    private static String optionalString(JsonObject body, String key) {
+        JsonElement value = body.get(key);
+        if (value == null || value.isJsonNull()) {
+            return "";
+        }
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new ApiError(400, "The " + key + " field must be a string.");
+        }
+        return value.getAsString();
+    }
 
+    private static List<String> optionalStringList(JsonObject body, String key) {
+        JsonElement value = body.get(key);
+        if (value == null || value.isJsonNull()) {
+            return new ArrayList<>();
+        }
+        if (!value.isJsonArray()) {
+            throw new ApiError(400, "The " + key + " field must be a list of strings.");
+        }
+        List<String> result = new ArrayList<>();
+        JsonArray array = value.getAsJsonArray();
+        for (JsonElement item : array) {
+            if (!item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()
+                    || item.getAsString().trim().isEmpty()) {
+                throw new ApiError(400, "The " + key + " field must contain non-empty strings.");
+            }
+            result.add(item.getAsString().trim());
+        }
+        return result;
+    }
+
+    private static void respond(Context context, int status, Object value) {
+        context.status(status);
+        context.contentType("application/json; charset=utf-8");
+        context.header("Cache-Control", "no-store");
+        context.result(GSON.toJson(value));
+    }
+
+    private static Map<String, Object> object(Object... values) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (int index = 0; index < values.length; index += 2) {
+            result.put((String) values[index], values[index + 1]);
+        }
+        return result;
+    }
+
+    private static List<String> extractSkills(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            throw new ApiError(400, "The content field is required.");
+        }
+        List<String> result = new ArrayList<>();
+        for (Map.Entry<String, Pattern> entry : SKILL_PATTERNS.entrySet()) {
+            if (entry.getValue().matcher(text).find()) {
+                result.add(entry.getKey());
+            }
+        }
+        result.sort(String.CASE_INSENSITIVE_ORDER);
+        return result;
+    }
+
+    private static List<String> displaySkills(Iterable<String> values) {
+        Map<String, String> names = new LinkedHashMap<>();
+        for (String skill : SKILLS) {
+            names.put(skill.toLowerCase(Locale.ROOT), skill);
+        }
+        List<String> result = new ArrayList<>();
+        for (String skill : values) {
+            result.add(names.getOrDefault(skill.toLowerCase(Locale.ROOT), skill));
+        }
+        result.sort(String.CASE_INSENSITIVE_ORDER);
+        return result;
+    }
+
+    private static Map<String, Pattern> createSkillPatterns() {
+        Map<String, Pattern> patterns = new LinkedHashMap<>();
+        for (String skill : SKILLS) {
+            String expression = "(?<![\\p{L}\\p{N}])" + Pattern.quote(skill) + "(?![\\p{L}\\p{N}])";
+            patterns.put(skill, Pattern.compile(expression, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+        }
+        return Collections.unmodifiableMap(patterns);
+    }
+
+    private static String hashPassword(String password, byte[] salt) {
+        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, PASSWORD_ITERATIONS, 256);
         try {
-            if (resume == null) {
-                resume = new Resume(user.getEmail(), fullName, summary);
+            return Base64.getEncoder().encodeToString(
+                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                            .generateSecret(spec).getEncoded());
+        } catch (GeneralSecurityException exception) {
+            throw new IllegalStateException("Password hashing is not available in this Java runtime.", exception);
+        } finally {
+            spec.clearPassword();
+        }
+    }
+
+    private static boolean passwordMatches(String password, String credential) {
+        String[] parts = credential.split("\\.", 2);
+        byte[] salt = Base64.getDecoder().decode(parts[0]);
+        byte[] expected = Base64.getDecoder().decode(parts[1]);
+        byte[] actual = Base64.getDecoder().decode(hashPassword(password, salt));
+        return MessageDigest.isEqual(expected, actual);
+    }
+
+    private static boolean sameEmail(String first, String second) {
+        return first.equalsIgnoreCase(second);
+    }
+
+    private static void configureErrors(JavalinConfig config) {
+        config.routes.exception(ApiError.class, (exception, context) ->
+                respond(context, exception.status, Map.of("error", exception.getMessage())));
+        config.routes.exception(IllegalArgumentException.class, (exception, context) ->
+                respond(context, 400, Map.of("error", exception.getMessage())));
+        config.routes.exception(Exception.class, (exception, context) -> {
+            System.err.println("CareerFit request failed: " + exception.getMessage());
+            exception.printStackTrace(System.err);
+            respond(context, 500, Map.of(
+                    "error", "The CareerFit server could not complete the request."));
+        });
+        config.routes.error(404, context -> {
+            if (context.path().startsWith("/api/")) {
+                respond(context, 404, Map.of("error", "The requested API resource was not found."));
             } else {
-                resume.setFullName(fullName);
-                resume.setSummary(summary);
+                context.result("File not found.");
             }
-            dataStorage.saveResume(resume);
-            System.out.println("Resume details saved.");
-        } catch (IllegalArgumentException exception) {
-            System.out.println("Could not save resume: " + exception.getMessage());
-        }
+        });
     }
 
-    private static void addResumeSkills(Scanner scanner, DataStorage dataStorage, User user) {
-        Resume resume = dataStorage.getResume(user.getEmail());
-        if (resume == null) {
-            System.out.println("Add your resume details before adding skills.");
-            return;
-        }
-
-        HashSet<String> skills = readSkills(scanner, "Enter skills separated by commas: ");
-        resume.addSkills(skills);
-        dataStorage.saveResume(resume);
-        System.out.println("Resume skills saved: " + resume.getSkills());
+    private static void configureCors(JavalinConfig config) {
+        config.routes.before(context -> {
+            String origin = context.header("Origin");
+            if (origin == null) {
+                return;
+            }
+            if (!isLocalOrigin(origin)) {
+                throw new ApiError(403, "Only requests from a local CareerFit page are allowed.");
+            }
+            context.header("Access-Control-Allow-Origin", origin);
+            context.header("Access-Control-Allow-Credentials", "true");
+            context.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+            context.header("Access-Control-Allow-Headers", "Accept, Content-Type");
+            context.header("Vary", "Origin");
+        });
+        config.routes.options("/*", context -> context.status(204));
     }
 
-    private static void addJob(Scanner scanner, DataStorage dataStorage) {
-        System.out.println("\nAdd a job");
-        String title = readRequiredLine(scanner, "Job title: ");
-        String description = readRequiredLine(scanner, "Job description: ");
-        HashSet<String> requiredSkills = readSkills(scanner, "Enter required skills separated by commas: ");
-
+    private static boolean isLocalOrigin(String value) {
         try {
-            Job job = dataStorage.addJob(title, description, requiredSkills);
-            System.out.println("Job added with ID " + job.getId() + ".");
+            URI origin = URI.create(value);
+            String host = origin.getHost();
+            return "http".equalsIgnoreCase(origin.getScheme())
+                    && host != null
+                    && (host.equalsIgnoreCase("localhost") || host.equals("127.0.0.1")
+                    || host.equals("::1"))
+                    && origin.getRawUserInfo() == null
+                    && (origin.getRawPath() == null || origin.getRawPath().isEmpty())
+                    && origin.getRawQuery() == null
+                    && origin.getRawFragment() == null;
         } catch (IllegalArgumentException exception) {
-            System.out.println("Could not add job: " + exception.getMessage());
+            return false;
         }
     }
 
-    private static void displayJobs(DataStorage dataStorage) {
-        ArrayList<Job> jobs = dataStorage.getJobs();
-        System.out.println("\nAvailable Jobs");
-        for (Job job : jobs) {
-            System.out.println(job);
-            System.out.println("Required skills: " + job.getRequiredSkills());
-            System.out.println();
-        }
-    }
-
-    private static void matchResume(Scanner scanner, DataStorage dataStorage, User user) {
-        Resume resume = dataStorage.getResume(user.getEmail());
-        if (resume == null) {
-            System.out.println("Add your resume before starting a match.");
-            return;
-        }
-        if (resume.getSkills().isEmpty()) {
-            System.out.println("Add skills to your resume before starting a match.");
-            return;
-        }
-
-        displayJobs(dataStorage);
-        String jobId = readRequiredLine(scanner, "Enter the ID of the job to match: ");
-        Job job = dataStorage.getJob(jobId);
-        if (job == null) {
-            System.out.println("No job was found with that ID.");
-            return;
-        }
-
-        ResumeMatcher matcher = new ResumeMatcher();
-        MatchReport report = matcher.compare(resume, job);
-        dataStorage.saveReport(report);
-        displayReport(report);
-        System.out.println("This report has been saved for this session.");
-    }
-
-    private static void displayPreviousReports(DataStorage dataStorage, User user) {
-        ArrayList<MatchReport> reports = dataStorage.getReports(user.getEmail());
-        if (reports.isEmpty()) {
-            System.out.println("You do not have any matching reports yet.");
-            return;
-        }
-
-        System.out.println("\nPrevious Matching Reports");
-        for (int index = 0; index < reports.size(); index++) {
-            System.out.println("\nReport " + (index + 1));
-            displayReport(reports.get(index));
-        }
-    }
-
-    private static void displayReport(MatchReport report) {
-        System.out.println("Job: " + report.getJobTitle());
-        System.out.println("Resume: " + report.getResumeName());
-        System.out.printf(Locale.ROOT, "Matching percentage: %.2f%%%n", report.getMatchingPercentage());
-        System.out.println("Matched skills: " + report.getMatchedSkills());
-        System.out.println("Missing skills: " + report.getMissingSkills());
-        System.out.println("Created: " + report.getCreatedAt());
-    }
-
-    private static String readRequiredLine(Scanner scanner, String prompt) {
-        while (true) {
-            System.out.print(prompt);
-            String value = scanner.nextLine().trim();
-            if (!value.isEmpty()) {
-                return value;
-            }
-            System.out.println("This value cannot be empty.");
-        }
-    }
-
-    private static HashSet<String> readSkills(Scanner scanner, String prompt) {
-        while (true) {
-            System.out.print(prompt);
-            String input = scanner.nextLine();
-            HashSet<String> skills = parseSkills(input);
-            if (!skills.isEmpty()) {
-                return skills;
-            }
-            System.out.println("Enter at least one skill.");
-        }
-    }
-
-    private static HashSet<String> parseSkills(String input) {
-        HashSet<String> skills = new HashSet<>();
-        String[] parts = input.split(",");
-
-        for (String part : parts) {
-            String skill = part.trim().toLowerCase(Locale.ROOT);
-            if (!skill.isEmpty()) {
-                skills.add(skill);
+    private static Path findFrontendRoot() throws IOException {
+        Path workingDirectory = Paths.get("").toAbsolutePath().normalize();
+        Path[] candidates = {
+            workingDirectory.resolve("frontend"),
+            workingDirectory.resolve("..").resolve("frontend").normalize(),
+            workingDirectory.resolve("..").resolve("SmartResumeAnalyzer").resolve("frontend").normalize(),
+            workingDirectory.resolve("SmartResumeAnalyzer").resolve("frontend").normalize()
+        };
+        for (Path candidate : candidates) {
+            if (Files.isDirectory(candidate) && Files.isRegularFile(candidate.resolve("index.html"))) {
+                return candidate;
             }
         }
-        return skills;
+        throw new IOException("Could not find frontend/index.html. Run the server from the project directory.");
+    }
+
+    private static int configuredPort() {
+        String value = System.getenv("CAREERFIT_PORT");
+        if (value == null || value.trim().isEmpty()) {
+            return 8080;
+        }
+        try {
+            int port = Integer.parseInt(value.trim());
+            if (port < 1 || port > 65535) {
+                throw new NumberFormatException("outside valid port range");
+            }
+            return port;
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException(
+                    "CAREERFIT_PORT must be a number from 1 to 65535.", exception);
+        }
+    }
+
+    private static final class Session {
+        private final String email;
+        private final Instant expiresAt;
+
+        private Session(String email, Instant expiresAt) {
+            this.email = email;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    private static final class ApiError extends RuntimeException {
+        private final int status;
+
+        private ApiError(int status, String message) {
+            super(message);
+            this.status = status;
+        }
     }
 }

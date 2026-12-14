@@ -122,19 +122,6 @@ function validateRegistration(form) {
   return !nameError && !emailError && !passwordError && !confirmError && !termsError;
 }
 
-try {
-  if (window.CareerFitDemoSession.get()) {
-    window.location.replace("dashboard.html");
-  }
-} catch (error) {
-  if (!window.CareerFitDemoSession.isStorageError(error)) {
-    throw error;
-  }
-
-  document.querySelector("[data-form-status]").textContent =
-    "Browser storage is unavailable, so the demo session cannot be checked.";
-}
-
 document.querySelectorAll(".auth-form").forEach((form) => {
   const formType = form.dataset.authForm;
   const status = form.querySelector("[data-form-status]");
@@ -159,7 +146,7 @@ document.querySelectorAll(".auth-form").forEach((form) => {
     status.textContent = "";
   });
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
     status.textContent = "";
 
@@ -167,19 +154,47 @@ document.querySelectorAll(".auth-form").forEach((form) => {
       ? validateLogin(form)
       : validateRegistration(form);
 
-    if (valid) {
-      try {
-        const remember = formType === "register"
-          || form.querySelector("#remember-me").checked;
-        window.CareerFitDemoSession.start({ remember });
-        window.location.assign("dashboard.html");
-      } catch (error) {
-        if (!window.CareerFitDemoSession.isStorageError(error)) {
-          throw error;
-        }
+    if (!valid) {
+      return;
+    }
 
-        status.textContent = "Browser storage is unavailable, so a demo session could not be started.";
+    const submitButton = form.querySelector('button[type="submit"]');
+    submitButton.disabled = true;
+    try {
+      const request = formType === "login"
+        ? {
+          path: "/api/auth/login",
+          body: {
+            email: form.querySelector("#login-email").value.trim(),
+            password: form.querySelector("#login-password").value
+          }
+        }
+        : {
+          path: "/api/auth/register",
+          body: {
+            name: form.querySelector("#register-name").value.trim(),
+            email: form.querySelector("#register-email").value.trim(),
+            password: form.querySelector("#register-password").value
+          }
+        };
+      await window.CareerFitApi.request(request.path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request.body)
+      });
+
+      if (formType === "login") {
+        window.location.assign("dashboard.html");
+        return;
       }
+
+      form.reset();
+      updatePasswordStrength(form);
+      status.textContent = "Account created. You can now sign in.";
+    } catch (error) {
+      status.textContent = error.message || "Authentication request failed. Please try again.";
+    } finally {
+      submitButton.disabled = false;
     }
   });
 });
