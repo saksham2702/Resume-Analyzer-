@@ -60,6 +60,20 @@
     getCurrentUser() {
       return api.request("/api/auth/me").then((response) => response.user);
     },
+    updateProfile(profile) {
+      return api.request("/api/auth/me", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(profile)
+      }).then((response) => response.user);
+    },
+    changePassword(passwords) {
+      return api.request("/api/auth/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(passwords)
+      });
+    },
     logout() {
       return api.request("/api/auth/logout", { method: "POST" });
     },
@@ -78,7 +92,11 @@
       return api.request(path, {
         method: updating ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: resume.title, content: resume.content })
+        body: JSON.stringify({
+          title: resume.title,
+          content: resume.content,
+          skills: Array.isArray(resume.skills) ? resume.skills : []
+        })
       }).then((response) => response.resume);
     },
     analyzeResume(resume) {
@@ -109,16 +127,21 @@
       }).then((response) => response.job);
     },
     compareJob(comparison) {
-      return api.request("/api/match", {
+      return this.saveJob({
+        title: comparison.jobTitle,
+        companyName: comparison.companyName || "",
+        description: comparison.jobDescription,
+        requiredSkills: Array.isArray(comparison.requiredSkills)
+          ? comparison.requiredSkills
+          : []
+      }).then((job) => api.request("/api/match", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           resumeId: String(comparison.resumeId),
-          jobTitle: comparison.jobTitle,
-          companyName: comparison.companyName || "",
-          jobDescription: comparison.jobDescription
+          jobId: String(job.id)
         })
-      });
+      }));
     },
     getMatch(id) {
       return api.request(`/api/reports/${encodeURIComponent(id)}`)
@@ -127,13 +150,6 @@
     listMatches() {
       return api.request("/api/reports")
         .then((response) => ({ matches: response.reports }));
-    },
-    saveMatchReport(report) {
-      return api.request("/api/reports", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: report.id })
-      }).then((response) => response.report);
     }
   };
 })();

@@ -11,17 +11,17 @@ import io.javalin.http.Context;
 import io.javalin.http.staticfiles.Location;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,14 +31,12 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.regex.Pattern;
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
+import org.mindrot.jbcrypt.BCrypt;
 
 public final class Main {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String SESSION_COOKIE = "CAREERFIT_SESSION";
-    private static final int PASSWORD_ITERATIONS = 120_000;
     private static final long SESSION_LIFETIME_SECONDS = 12 * 60 * 60;
     private static final String[] SKILLS = {
         "Agile", "AWS", "Azure", "Bash", "C#", "C++", "CSS", "Communication",
@@ -51,21 +49,21 @@ public final class Main {
     };
     private static final Map<String, Pattern> SKILL_PATTERNS = createSkillPatterns();
 
-    private static final ConcurrentMap<String, User> USERS = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<String, String> PASSWORDS = new ConcurrentHashMap<>();
+    private static final CareerFitRepository REPOSITORY = new CareerFitRepository();
     private static final ConcurrentMap<String, Session> SESSIONS = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<String, ConcurrentMap<String, Resume>> RESUMES =
-            new ConcurrentHashMap<>();
-    private static final ConcurrentMap<String, ConcurrentMap<String, Job>> JOBS =
-            new ConcurrentHashMap<>();
-    private static final ConcurrentMap<String, MatchReport> REPORTS = new ConcurrentHashMap<>();
 
     private Main() {
     }
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws Exception {
         Path frontendRoot = findFrontendRoot();
         int port = configuredPort();
+        try (Connection connection = DatabaseConnection.getConnection()) {
+            if (!connection.isValid(2)) {
+                throw new SQLException("The CareerFit MySQL connection is not valid.");
+            }
+        }
+        System.out.println("Connected to the CareerFit MySQL database.");
 
         Javalin.create(config -> {
             config.jetty.host = "127.0.0.1";
@@ -80,7 +78,6 @@ public final class Main {
 
         System.out.println("CareerFit Javalin server ready at http://127.0.0.1:" + port + "/");
         System.out.println("Serving frontend from " + frontendRoot);
-        System.out.println("Account and application data are temporary and reset when the server stops.");
     }
 
     private static void registerRoutes(JavalinConfig config) {
@@ -88,6 +85,8 @@ public final class Main {
         config.routes.post("/api/auth/login", Main::login);
         config.routes.get("/api/auth/me", context ->
                 respond(context, 200, object("user", userResponse(currentUser(context)))));
+        config.routes.put("/api/auth/me", Main::updateProfile);
+        config.routes.post("/api/auth/password", Main::changePassword);
         config.routes.post("/api/auth/logout", context -> {
             String token = context.cookie(SESSION_COOKIE);
             if (token != null) {
@@ -101,14 +100,13 @@ public final class Main {
         config.routes.post("/api/resumes", context -> {
             User user = currentUser(context);
             JsonObject body = readObject(context);
-            Resume resume = saveResume(user, null,
-                    requiredString(body, "title"), requiredString(body, "content"));
+            Resume resume = saveResume(user, null, requiredString(body, "title"),
+                    requiredString(body, "content"), optionalStringList(body, "skills"));
             respond(context, 201, object("resume", resumeResponse(resume)));
         });
         config.routes.get("/api/resumes", context -> {
             User user = currentUser(context);
-            List<Resume> resumes = new ArrayList<>(ownerResumes(user).values());
-            resumes.sort(Comparator.comparing(Resume::getUpdatedAt).reversed());
+            List<Resume> resumes = REPOSITORY.listResumes(user);
             List<Map<String, Object>> results = new ArrayList<>();
             for (Resume resume : resumes) {
                 results.add(resumeResponse(resume));
@@ -116,19 +114,24 @@ public final class Main {
             respond(context, 200, object("resumes", results));
         });
         config.routes.get("/api/resumes/{id}", context -> {
-            Resume resume = findResume(currentUser(context), context.pathParam("id"));
+            User user = currentUser(context);
+            Resume resume = REPOSITORY.findResume(user, context.pathParam("id"));
+            if (resume == null) {
+                throw new ApiError(404, "The requested resume was not found.");
+            }
             respond(context, 200, object("resume", resumeResponse(resume)));
         });
         config.routes.put("/api/resumes/{id}", context -> {
             User user = currentUser(context);
             JsonObject body = readObject(context);
             Resume resume = saveResume(user, context.pathParam("id"),
-                    requiredString(body, "title"), requiredString(body, "content"));
+                    requiredString(body, "title"), requiredString(body, "content"),
+                    optionalStringList(body, "skills"));
             respond(context, 200, object("resume", resumeResponse(resume)));
         });
         config.routes.delete("/api/resumes/{id}", context -> {
             User user = currentUser(context);
-            if (ownerResumes(user).remove(context.pathParam("id")) == null) {
+            if (!REPOSITORY.deleteResume(user, context.pathParam("id"))) {
                 throw new ApiError(404, "The requested resume was not found.");
             }
             context.status(204);
@@ -137,14 +140,22 @@ public final class Main {
             User user = currentUser(context);
             JsonObject body = readObject(context);
             String content = requiredString(body, "content");
+            if (content.length() > 1_000_000) {
+                throw new ApiError(400, "Resume content exceeds the allowed length.");
+            }
             List<String> skills = extractSkills(content);
             String id = optionalString(body, "id");
             if (!id.isEmpty()) {
-                Resume resume = findResume(user, id);
+                Resume resume = REPOSITORY.findResume(user, id);
+                if (resume == null) {
+                    throw new ApiError(404, "The requested resume was not found.");
+                }
                 if (!resume.getContent().equals(content)) {
                     throw new ApiError(409, "Save the changed resume before analyzing it.");
                 }
-                resume.recordAnalysis();
+                if (!REPOSITORY.recordResumeAnalysis(user, id, content)) {
+                    throw new ApiError(409, "Save the changed resume before analyzing it.");
+                }
             }
             Map<String, Object> result = object("extractedSkills", skills);
             String title = optionalString(body, "title");
@@ -158,23 +169,28 @@ public final class Main {
             User user = currentUser(context);
             JsonObject body = readObject(context);
             String title = requiredString(body, "title").trim();
+            String companyName = optionalString(body, "companyName").trim();
             String description = requiredString(body, "description");
+            if (title.length() > 160 || companyName.length() > 160
+                    || description.length() > 1_000_000) {
+                throw new ApiError(400, "Job details exceed the allowed length.");
+            }
             List<String> skills = optionalStringList(body, "requiredSkills");
             if (skills.isEmpty()) {
                 skills = extractSkills(description);
             }
-            if (skills.isEmpty()) {
+            if (skills.isEmpty() || skills.size() > 100) {
                 throw new ApiError(422,
-                        "No required skills were provided or recognized in the job description.");
+                        "A job must have between 1 and 100 required skills.");
             }
-            Job job = new Job(UUID.randomUUID().toString(), title, description, new HashSet<>(skills));
-            ownerJobs(user).put(job.getId(), job);
+            Job job = new Job("pending", title, companyName,
+                    description, new HashSet<>(skills));
+            job = REPOSITORY.saveJob(user, job);
             respond(context, 201, object("job", jobResponse(job)));
         });
         config.routes.get("/api/jobs", context -> {
             User user = currentUser(context);
-            List<Job> jobs = new ArrayList<>(ownerJobs(user).values());
-            jobs.sort(Comparator.comparing(Job::getTitle, String.CASE_INSENSITIVE_ORDER));
+            List<Job> jobs = REPOSITORY.listJobs(user);
             List<Map<String, Object>> results = new ArrayList<>();
             for (Job job : jobs) {
                 results.add(jobResponse(job));
@@ -182,7 +198,7 @@ public final class Main {
             respond(context, 200, object("jobs", results));
         });
         config.routes.get("/api/jobs/{id}", context -> {
-            Job job = ownerJobs(currentUser(context)).get(context.pathParam("id"));
+            Job job = REPOSITORY.findJob(currentUser(context), context.pathParam("id"));
             if (job == null) {
                 throw new ApiError(404, "The requested job was not found.");
             }
@@ -193,19 +209,15 @@ public final class Main {
         config.routes.post("/api/reports", context -> {
             User user = currentUser(context);
             String id = requiredString(readObject(context), "id").trim();
-            MatchReport report = findReport(user, id);
-            report.setSaved(true);
-            respond(context, 201, object("report", reportResponse(report)));
+            MatchReport report = REPOSITORY.findReport(user, id);
+            if (report == null) {
+                throw new ApiError(404, "The requested report was not found.");
+            }
+            respond(context, 200, object("report", reportResponse(report)));
         });
         config.routes.get("/api/reports", context -> {
             User user = currentUser(context);
-            List<MatchReport> reports = new ArrayList<>();
-            for (MatchReport report : REPORTS.values()) {
-                if (report.isSaved() && sameEmail(report.getOwnerEmail(), user.getEmail())) {
-                    reports.add(report);
-                }
-            }
-            reports.sort(Comparator.comparing(MatchReport::getComparedAt).reversed());
+            List<MatchReport> reports = REPOSITORY.listReports(user);
             List<Map<String, Object>> results = new ArrayList<>();
             for (MatchReport report : reports) {
                 results.add(reportResponse(report));
@@ -213,8 +225,8 @@ public final class Main {
             respond(context, 200, object("reports", results));
         });
         config.routes.get("/api/reports/{id}", context -> {
-            MatchReport report = findReport(currentUser(context), context.pathParam("id"));
-            if (!report.isSaved()) {
+            MatchReport report = REPOSITORY.findReport(currentUser(context), context.pathParam("id"));
+            if (report == null) {
                 throw new ApiError(404, "The requested report was not found.");
             }
             respond(context, 200, object("report", reportResponse(report)));
@@ -223,100 +235,151 @@ public final class Main {
 
     private static void register(Context context) {
         JsonObject body = readObject(context);
-        User user = new User(requiredString(body, "name"), requiredString(body, "email"));
+        User submittedUser = new User(requiredString(body, "name"), requiredString(body, "email"));
         String password = requiredString(body, "password");
-        if (password.length() < 8) {
-            throw new ApiError(400, "Password must contain at least 8 characters.");
+        if (submittedUser.getName().length() > 160 || submittedUser.getEmail().length() > 254) {
+            throw new ApiError(400, "Name or email exceeds the allowed length.");
         }
-        String email = user.getEmail();
-        byte[] salt = new byte[16];
-        RANDOM.nextBytes(salt);
-        String credential = Base64.getEncoder().encodeToString(salt)
-                + "." + hashPassword(password, salt);
-        if (USERS.putIfAbsent(email, user) != null) {
-            throw new ApiError(409, "An account with that email already exists.");
+        if (password.length() < 8 || password.getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw new ApiError(400, "Password must contain 8 to 72 UTF-8 bytes.");
         }
-        PASSWORDS.put(email, credential);
+        String passwordHash = BCrypt.hashpw(password, BCrypt.gensalt(12));
+        User user;
+        try {
+            user = REPOSITORY.createUser(
+                    submittedUser.getName(), submittedUser.getEmail(), passwordHash);
+        } catch (SQLException exception) {
+            if ("23000".equals(exception.getSQLState())) {
+                throw new ApiError(409, "An account with that email already exists.");
+            }
+            throw new RuntimeException("Could not register the account.", exception);
+        }
         respond(context, 201, object("user", userResponse(user)));
     }
 
-    private static void login(Context context) {
+    private static void login(Context context) throws SQLException {
         JsonObject body = readObject(context);
         String email = requiredString(body, "email").trim().toLowerCase(Locale.ROOT);
         String password = requiredString(body, "password");
-        User user = USERS.get(email);
-        String credential = PASSWORDS.get(email);
-        if (user == null || credential == null || !passwordMatches(password, credential)) {
+        CareerFitRepository.UserCredentials credentials = REPOSITORY.findCredentialsByEmail(email);
+        if (credentials == null || !BCrypt.checkpw(password, credentials.passwordHash())) {
             throw new ApiError(401, "Email or password is incorrect.");
         }
         byte[] tokenBytes = new byte[32];
         RANDOM.nextBytes(tokenBytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
-        SESSIONS.put(token, new Session(email, Instant.now().plusSeconds(SESSION_LIFETIME_SECONDS)));
+        User user = credentials.user();
+        SESSIONS.put(token,
+                new Session(user.getId(), Instant.now().plusSeconds(SESSION_LIFETIME_SECONDS)));
         context.header("Set-Cookie", SESSION_COOKIE + "=" + token
                 + "; Path=/; Max-Age=" + SESSION_LIFETIME_SECONDS + "; HttpOnly; SameSite=Lax");
         respond(context, 200, object("user", userResponse(user)));
     }
 
-    private static void compare(User user, Context context) {
+    private static void updateProfile(Context context) throws SQLException {
+        User user = currentUser(context);
+        JsonObject body = readObject(context);
+        User updated;
+        try {
+            String name = requiredString(body, "name").trim();
+            String email = requiredString(body, "email").trim();
+            if (name.length() > 160 || email.length() > 254) {
+                throw new ApiError(400, "Name or email exceeds the allowed length.");
+            }
+            updated = REPOSITORY.updateUserProfile(user, name, email);
+        } catch (SQLException exception) {
+            if ("23000".equals(exception.getSQLState())) {
+                throw new ApiError(409, "An account with that email already exists.");
+            }
+            throw exception;
+        }
+        if (updated == null) {
+            throw new ApiError(404, "The signed-in account is no longer available.");
+        }
+        respond(context, 200, object("user", userResponse(updated)));
+    }
+
+    private static void changePassword(Context context) throws SQLException {
+        User user = currentUser(context);
+        JsonObject body = readObject(context);
+        String currentPassword = requiredString(body, "currentPassword");
+        String newPassword = requiredString(body, "newPassword");
+        if (newPassword.length() < 8
+                || newPassword.getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw new ApiError(400, "Password must contain 8 to 72 UTF-8 bytes.");
+        }
+        CareerFitRepository.UserCredentials credentials =
+                REPOSITORY.findCredentialsByEmail(user.getEmail());
+        if (credentials == null || !BCrypt.checkpw(currentPassword, credentials.passwordHash())) {
+            throw new ApiError(401, "The current password is incorrect.");
+        }
+        REPOSITORY.updatePasswordHash(user, BCrypt.hashpw(newPassword, BCrypt.gensalt(12)));
+        String currentToken = context.cookie(SESSION_COOKIE);
+        SESSIONS.entrySet().removeIf(entry ->
+                entry.getValue().userId.equals(user.getId())
+                        && !entry.getKey().equals(currentToken));
+        context.status(204);
+    }
+
+    private static void compare(User user, Context context) throws SQLException {
         JsonObject body = readObject(context);
         String resumeId = requiredString(body, "resumeId").trim();
-        String jobTitle = requiredString(body, "jobTitle").trim();
-        String companyName = optionalString(body, "companyName").trim();
-        String description = requiredString(body, "jobDescription");
-        Resume resume = findResume(user, resumeId);
-        List<String> skills = extractSkills(description);
-        if (skills.isEmpty()) {
-            throw new ApiError(422, "No recognized skills were found in the job description.");
+        Resume resume = REPOSITORY.findResume(user, resumeId);
+        if (resume == null) {
+            throw new ApiError(404, "The requested resume was not found.");
         }
-        Job job = new Job(UUID.randomUUID().toString(), jobTitle, description, new HashSet<>(skills));
+        String jobId = optionalString(body, "jobId").trim();
+        Job job;
+        if (!jobId.isEmpty()) {
+            job = REPOSITORY.findJob(user, jobId);
+            if (job == null) {
+                throw new ApiError(404, "The requested job was not found.");
+            }
+        } else {
+            String jobTitle = requiredString(body, "jobTitle").trim();
+            String companyName = optionalString(body, "companyName").trim();
+            String description = requiredString(body, "jobDescription");
+            if (jobTitle.length() > 160 || companyName.length() > 160
+                    || description.length() > 1_000_000) {
+                throw new ApiError(400, "Job details exceed the allowed length.");
+            }
+            List<String> skills = extractSkills(description);
+            if (skills.isEmpty()) {
+                throw new ApiError(422, "No recognized skills were found in the job description.");
+            }
+            job = new Job("pending", jobTitle, companyName, description, new HashSet<>(skills));
+            job = REPOSITORY.saveJob(user, job);
+        }
         MatchReport comparison = new ResumeMatcher().compare(resume, job);
-        MatchReport report = new MatchReport(
+        MatchReport comparisonReport = new MatchReport(
                 UUID.randomUUID().toString(), resume.getId(), user.getEmail(),
-                resume.getTitle(), job.getTitle(), companyName,
+                resume.getTitle(), job.getTitle(), job.getCompanyName(),
                 comparison.getMatchingPercentage(),
                 comparison.getMatchedSkills(), comparison.getMissingSkills());
-        REPORTS.put(report.getId(), report);
+        MatchReport report = REPOSITORY.saveReport(user, resume, job, comparisonReport);
         respond(context, 200, reportResponse(report));
     }
 
-    private static Resume saveResume(User user, String id, String title, String content) {
-        ConcurrentMap<String, Resume> resumes = ownerResumes(user);
-        if (id == null) {
-            String now = Instant.now().toString();
-            Resume resume = new Resume(UUID.randomUUID().toString(), user.getEmail(),
-                    title.trim(), content, new HashSet<>(extractSkills(content)), now, now, 0, null);
-            resumes.put(resume.getId(), resume);
-            return resume;
+    private static Resume saveResume(User user, String id, String title, String content,
+            List<String> additionalSkills)
+            throws SQLException {
+        if (title.trim().length() > 160 || content.length() > 1_000_000) {
+            throw new ApiError(400, "Resume title or content exceeds the allowed length.");
         }
-        Resume resume = findResume(user, id);
-        boolean contentChanged = !resume.getContent().equals(content);
-        resume.setTitle(title.trim());
-        resume.setContent(content);
-        resume.setSkills(new HashSet<>(extractSkills(content)));
-        if (contentChanged) {
-            resume.resetAnalysis();
+        HashSet<String> skills = new HashSet<>(extractSkills(content));
+        skills.addAll(additionalSkills);
+        if (skills.size() > 100) {
+            throw new ApiError(400, "A resume can contain at most 100 distinct skills.");
         }
-        return resume;
-    }
-
-    private static Resume findResume(User user, String id) {
-        Resume resume = ownerResumes(user).get(id);
+        Resume resume = REPOSITORY.saveResume(
+                user, id, title.trim(), content, new ArrayList<>(skills));
         if (resume == null) {
             throw new ApiError(404, "The requested resume was not found.");
         }
         return resume;
     }
 
-    private static MatchReport findReport(User user, String id) {
-        MatchReport report = REPORTS.get(id);
-        if (report == null || !sameEmail(report.getOwnerEmail(), user.getEmail())) {
-            throw new ApiError(404, "The requested report was not found.");
-        }
-        return report;
-    }
-
-    private static User currentUser(Context context) {
+    private static User currentUser(Context context) throws SQLException {
         String token = context.cookie(SESSION_COOKIE);
         Session session = token == null ? null : SESSIONS.get(token);
         if (session == null || !Instant.now().isBefore(session.expiresAt)) {
@@ -325,20 +388,12 @@ public final class Main {
             }
             throw new ApiError(401, "Sign in to continue.");
         }
-        User user = USERS.get(session.email);
+        User user = REPOSITORY.findUserById(session.userId);
         if (user == null) {
             SESSIONS.remove(token);
             throw new ApiError(401, "The signed-in account is no longer available.");
         }
         return user;
-    }
-
-    private static ConcurrentMap<String, Resume> ownerResumes(User user) {
-        return RESUMES.computeIfAbsent(user.getEmail(), key -> new ConcurrentHashMap<>());
-    }
-
-    private static ConcurrentMap<String, Job> ownerJobs(User user) {
-        return JOBS.computeIfAbsent(user.getEmail(), key -> new ConcurrentHashMap<>());
     }
 
     private static Map<String, Object> userResponse(User user) {
@@ -354,6 +409,7 @@ public final class Main {
 
     private static Map<String, Object> jobResponse(Job job) {
         return object("id", job.getId(), "title", job.getTitle(),
+                "companyName", job.getCompanyName(),
                 "description", job.getDescription(),
                 "requiredSkills", displaySkills(job.getRequiredSkills()));
     }
@@ -420,7 +476,9 @@ public final class Main {
         JsonArray array = value.getAsJsonArray();
         for (JsonElement item : array) {
             if (!item.isJsonPrimitive() || !item.getAsJsonPrimitive().isString()
-                    || item.getAsString().trim().isEmpty()) {
+                    || item.getAsString().trim().isEmpty()
+                    || item.getAsString().trim().length() > 80
+                    || result.size() >= 100) {
                 throw new ApiError(400, "The " + key + " field must contain non-empty strings.");
             }
             result.add(item.getAsString().trim());
@@ -477,31 +535,6 @@ public final class Main {
             patterns.put(skill, Pattern.compile(expression, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
         }
         return Collections.unmodifiableMap(patterns);
-    }
-
-    private static String hashPassword(String password, byte[] salt) {
-        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, PASSWORD_ITERATIONS, 256);
-        try {
-            return Base64.getEncoder().encodeToString(
-                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                            .generateSecret(spec).getEncoded());
-        } catch (GeneralSecurityException exception) {
-            throw new IllegalStateException("Password hashing is not available in this Java runtime.", exception);
-        } finally {
-            spec.clearPassword();
-        }
-    }
-
-    private static boolean passwordMatches(String password, String credential) {
-        String[] parts = credential.split("\\.", 2);
-        byte[] salt = Base64.getDecoder().decode(parts[0]);
-        byte[] expected = Base64.getDecoder().decode(parts[1]);
-        byte[] actual = Base64.getDecoder().decode(hashPassword(password, salt));
-        return MessageDigest.isEqual(expected, actual);
-    }
-
-    private static boolean sameEmail(String first, String second) {
-        return first.equalsIgnoreCase(second);
     }
 
     private static void configureErrors(JavalinConfig config) {
@@ -593,11 +626,11 @@ public final class Main {
     }
 
     private static final class Session {
-        private final String email;
+        private final String userId;
         private final Instant expiresAt;
 
-        private Session(String email, Instant expiresAt) {
-            this.email = email;
+        private Session(String userId, Instant expiresAt) {
+            this.userId = userId;
             this.expiresAt = expiresAt;
         }
     }

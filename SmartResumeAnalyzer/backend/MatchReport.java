@@ -2,7 +2,7 @@ import java.time.LocalDateTime;
 import java.util.HashSet;
 import java.util.UUID;
 
-public class MatchReport {
+public final class MatchReport {
     private final String id;
     private final String resumeId;
     private final String ownerEmail;
@@ -24,6 +24,13 @@ public class MatchReport {
     public MatchReport(String id, String resumeId, String ownerEmail, String resumeName, String jobTitle,
             String companyName, double matchingPercentage, HashSet<String> matchedSkills,
             HashSet<String> missingSkills) {
+        this(id, resumeId, ownerEmail, resumeName, jobTitle, companyName,
+                matchingPercentage, matchedSkills, missingSkills, LocalDateTime.now());
+    }
+
+    public MatchReport(String id, String resumeId, String ownerEmail, String resumeName, String jobTitle,
+            String companyName, double matchingPercentage, HashSet<String> matchedSkills,
+            HashSet<String> missingSkills, LocalDateTime createdAt) {
         if (id == null || id.trim().isEmpty()) {
             throw new IllegalArgumentException("Report ID cannot be empty.");
         }
@@ -43,6 +50,9 @@ public class MatchReport {
         if (matchedSkills == null || missingSkills == null) {
             throw new IllegalArgumentException("Skill lists cannot be null.");
         }
+        if (createdAt == null) {
+            throw new IllegalArgumentException("Report creation time cannot be null.");
+        }
         this.id = id.trim();
         this.resumeId = resumeId == null ? "" : resumeId.trim();
         this.ownerEmail = ownerEmail.trim().toLowerCase(java.util.Locale.ROOT);
@@ -52,7 +62,7 @@ public class MatchReport {
         this.matchingPercentage = matchingPercentage;
         this.matchedSkills = new HashSet<>(matchedSkills);
         this.missingSkills = new HashSet<>(missingSkills);
-        this.createdAt = LocalDateTime.now();
+        this.createdAt = createdAt;
     }
 
     public String getId() {
