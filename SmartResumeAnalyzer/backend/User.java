@@ -1,7 +1,7 @@
 import java.util.Locale;
 import java.util.UUID;
 
-public class User {
+public final class User {
     private final String id;
     private String name;
     private final String email;
@@ -17,7 +17,8 @@ public class User {
         this.id = id.trim();
         setName(name);
         if (email == null || email.trim().isEmpty()
-                || !email.contains("@") || email.lastIndexOf('.') < email.indexOf('@') + 2) {
+                || !email.trim().matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+                || email.trim().length() > 254) {
             throw new IllegalArgumentException("Enter a valid email address.");
         }
         this.email = email.trim().toLowerCase(Locale.ROOT);

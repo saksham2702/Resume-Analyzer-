@@ -9,14 +9,13 @@ let dashboardData = null;
 let resumeRecords = [];
 let resumeDraft = null;
 let resumeAnalysis = null;
-let currentMatchReport = null;
 
 const routeTitles = {
   dashboard: ["Your Workspace", "Everything you need to understand your resume and explore career opportunities."],
   "resume-analyzer": ["Resume Analyzer", "Write or paste your resume below to review and analyze your professional profile."],
   "job-matcher": ["Job Matcher", "Compare your resume with a job description to understand how closely your profile matches the requirements."],
-  "my-resumes": ["My Resumes", "Review resumes stored temporarily by the Java server."],
-  "match-history": ["Match History", "Review reports saved temporarily by the Java server."],
+  "my-resumes": ["My Resumes", "Review resumes saved to your CareerFit database."],
+  "match-history": ["Match History", "Review reports saved to your CareerFit database."],
   profile: ["Profile", "Manage your personal and account details."],
   settings: ["Settings", "Manage your account preferences."]
 };
@@ -143,7 +142,7 @@ function renderDashboard() {
       <p class="welcome-line">Welcome to your CareerFit workspace</p>
     </section>
     <section class="stats-grid" aria-label="Account statistics">
-      ${stats.map(([label, key, symbol]) => `<article class="stat-card stat-card-${key}"><div class="stat-card-top"><span class="stat-label">${label}</span><span class="stat-icon" aria-hidden="true">${icon(symbol)}</span></div><strong class="stat-value" data-stat="${key}">--</strong><span class="stat-footnote">Temporary server data</span></article>`).join("")}
+      ${stats.map(([label, key, symbol]) => `<article class="stat-card stat-card-${key}"><div class="stat-card-top"><span class="stat-label">${label}</span><span class="stat-icon" aria-hidden="true">${icon(symbol)}</span></div><strong class="stat-value" data-stat="${key}">--</strong><span class="stat-footnote">Saved database records</span></article>`).join("")}
     </section>
     <p class="form-status" data-dashboard-status role="status" aria-live="polite"></p>
     <div class="dashboard-lower-grid">
@@ -366,13 +365,18 @@ You can write your resume in any structure you prefer.`;
     <div class="editor-layout">
       <section class="panel form-panel document-panel" aria-labelledby="resume-editor-title">
         <h2 id="resume-editor-title">${draft.id ? "Edit Resume" : "Your Resume"}</h2>
-        <p>Resumes are held in temporary Java server memory until restart. Analyze sends the resume text to the backend for skill extraction.</p>
+        <p>Resumes and skills are saved to your CareerFit database. Analyze identifies additional skills from the resume text.</p>
         <form data-resume-form novalidate>
           <div class="form-field">
             <label for="resume-title">Resume Title</label>
             <input id="resume-title" name="title" type="text" maxlength="120" placeholder="e.g. Java Developer Resume" value="${escapeHtml(draft.title)}" aria-describedby="resume-title-error" required>
             <p class="form-error" id="resume-title-error" data-title-error aria-live="polite"></p>
           </div>
+        <div class="form-field">
+          <label for="resume-skills">Skills</label>
+          <input id="resume-skills" name="skills" type="text" maxlength="8000" placeholder="e.g. Java, SQL, Communication" value="${escapeHtml(Array.isArray(draft.skills) ? draft.skills.join(", ") : "")}">
+          <p class="field-note">Enter additional skills separated by commas. Recognized skills in your resume text are included automatically.</p>
+        </div>
           ${editorField("resume-content", "Resume", resumePlaceholder, draft.content)}
           <div class="form-actions">
             <button class="button" type="button" data-save-resume>Save Resume</button>
@@ -412,6 +416,11 @@ function renderJobMatcher() {
             <label for="company-name">Company Name <span class="optional-label">(optional)</span></label>
             <input id="company-name" name="companyName" type="text" maxlength="160" placeholder="e.g. Acme Inc.">
           </div>
+          <div class="form-field">
+            <label for="required-skills">Required Skills <span class="optional-label">(optional)</span></label>
+            <input id="required-skills" name="requiredSkills" type="text" maxlength="8000" placeholder="e.g. Java, SQL, Docker">
+            <p class="field-note">Enter a comma-separated list. Leave blank to detect recognized skills from the job description.</p>
+          </div>
           ${editorField("job-description", "Job Description", `Paste or write the complete job description here...
 
 Include:
@@ -439,7 +448,7 @@ Include:
 function renderMyResumes() {
   return `${pageHeading("my-resumes")}
     <div class="table-toolbar">
-      <p>Resumes are held in temporary Java server memory and clear when the server restarts.</p>
+      <p>Your saved resumes are stored in your CareerFit database.</p>
       <a class="button" href="#resume-analyzer" data-new-resume>Create Resume ${icon("arrow")}</a>
     </div>
     <p class="form-status" data-resume-list-status role="status" aria-live="polite"></p>
@@ -455,7 +464,7 @@ function renderMyResumes() {
 
 function renderMatchHistory() {
   return `${pageHeading("match-history")}
-    <p class="field-note">Reports are held in temporary Java server memory and clear when the server restarts.</p>
+    <p class="field-note">Your matching reports are stored in your CareerFit database.</p>
     <section class="panel" aria-label="Job comparison history">
       <div class="table-wrap">
         <table class="data-table">
@@ -576,13 +585,19 @@ async function loadRouteData(route) {
       if (currentRoute() === route) {
         renderMatchRows(matches);
       }
+    } else if (route === "profile") {
+      const user = await window.CareerFitService.getCurrentUser();
+      if (currentRoute() === route) {
+        pageContent.querySelector("#profile-name").value = user.name;
+        pageContent.querySelector("#profile-email").value = user.email;
+      }
     }
   } catch (error) {
     if (currentRoute() !== route) {
       return;
     }
     const status = pageContent.querySelector(
-      "[data-dashboard-status], [data-resume-list-status], [data-match-list-status]"
+      "[data-dashboard-status], [data-resume-list-status], [data-match-list-status], [data-profile-status]"
     );
     if (status) {
       displayError(status, error, "Could not load account data.");
@@ -635,10 +650,10 @@ async function loadRouteData(route) {
 function renderProfile() {
   return `${pageHeading("profile")}
     <form class="profile-card" data-profile-form novalidate>
-      <div class="section-heading"><div><h2>Personal information</h2><p>Your details will load when account data is connected.</p></div></div>
+      <div class="section-heading"><div><h2>Personal information</h2><p>Update the name and email address associated with your account.</p></div></div>
       <div class="profile-grid">
-        <div class="form-field"><label for="profile-name">Full Name</label><input id="profile-name" type="text" placeholder="Not available" disabled></div>
-        <div class="form-field"><label for="profile-email">Email</label><input id="profile-email" type="email" placeholder="Not available" disabled></div>
+        <div class="form-field"><label for="profile-name">Full Name</label><input id="profile-name" type="text" maxlength="160" autocomplete="name" disabled required></div>
+        <div class="form-field"><label for="profile-email">Email</label><input id="profile-email" type="email" maxlength="254" autocomplete="email" disabled required></div>
       </div>
       <div class="profile-actions">
         <button class="button" type="button" data-edit-profile>Edit Profile</button>
@@ -653,7 +668,7 @@ function renderSettings() {
     <div class="settings-stack">
       <section class="setting-card" aria-labelledby="change-password-title">
         <h2 id="change-password-title">Change Password</h2>
-        <p>Password updates will be available when account services are connected.</p>
+        <p>Confirm your current password before setting a new one.</p>
         <form data-password-form novalidate>
           <div class="profile-grid">
             <div class="form-field"><label for="current-password">Current Password</label><input id="current-password" type="password" autocomplete="current-password" required></div>
@@ -665,9 +680,9 @@ function renderSettings() {
       </section>
       <section class="setting-card" aria-labelledby="account-settings-title">
         <h2 id="account-settings-title">Account Settings</h2>
-        <p>Account controls will be available when account services are connected.</p>
+        <p>Manage your account details and saved career data.</p>
         <a class="account-setting-row" href="#profile"><strong>Profile information</strong><span>Manage your details ${icon("arrow")}</span></a>
-        <div class="account-setting-row"><strong>Account data</strong><span>Not available yet</span></div>
+        <a class="account-setting-row" href="#my-resumes"><strong>Saved resumes</strong><span>View your database records ${icon("arrow")}</span></a>
       </section>
     </div>`;
 }
@@ -798,11 +813,7 @@ pageContent.addEventListener("click", (event) => {
   if (matchAction) {
     handleMatchAction(matchAction.dataset.matchId);
   }
-  if (event.target.closest("[data-save-match-report]")) {
-    saveCurrentMatchReport();
-  }
   if (event.target.closest("[data-compare-another]")) {
-    currentMatchReport = null;
     const form = pageContent.querySelector("[data-match-form]");
     form.querySelector("#job-title").value = "";
     form.querySelector("#company-name").value = "";
@@ -827,7 +838,7 @@ pageContent.addEventListener("click", (event) => {
     });
     pageContent.querySelector("[data-edit-profile]").hidden = true;
     pageContent.querySelector("[data-save-profile]").hidden = false;
-    pageContent.querySelector("[data-profile-status]").textContent = "Profile changes are not saved until account services are connected.";
+    pageContent.querySelector("[data-profile-status]").textContent = "";
     pageContent.querySelector("#profile-name").focus();
   }
 });
@@ -898,20 +909,6 @@ async function handleMatchAction(id) {
   }
 }
 
-async function saveCurrentMatchReport() {
-  const status = pageContent.querySelector("[data-match-action-status]");
-  try {
-    if (!currentMatchReport) {
-      throw new Error("Run a comparison before saving a report.");
-    }
-    await window.CareerFitService.saveMatchReport(currentMatchReport);
-    status.classList.remove("is-error");
-    status.textContent = "Report saved to temporary server memory.";
-  } catch (error) {
-    displayError(status, error, "Could not save the report.");
-  }
-}
-
 pageContent.addEventListener("submit", (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) {
@@ -931,23 +928,73 @@ pageContent.addEventListener("submit", (event) => {
   }
 
   if (form.matches("[data-profile-form]")) {
-    form.querySelector("[data-profile-status]").textContent = "Profile changes are not saved until account services are connected.";
+    submitProfile(form);
+    return;
   }
 
   if (form.matches("[data-password-form]")) {
-    const currentPassword = form.querySelector("#current-password");
-    const newPassword = form.querySelector("#new-password");
-    const status = form.querySelector("[data-password-status]");
-
-    if (!currentPassword.value || newPassword.value.length < 8) {
-      status.textContent = "Enter your current password and a new password with at least 8 characters.";
-      status.classList.add("is-error");
-    } else {
-      status.textContent = "Password updates are not connected. No changes were made.";
-      status.classList.remove("is-error");
-    }
+    submitPasswordChange(form);
   }
 });
+
+async function submitProfile(form) {
+  const name = form.querySelector("#profile-name");
+  const email = form.querySelector("#profile-email");
+  const status = form.querySelector("[data-profile-status]");
+  const saveButton = form.querySelector("[data-save-profile]");
+  status.textContent = "";
+  status.classList.remove("is-error");
+  if (!name.value.trim() || !email.value.trim() || !email.validity.valid) {
+    status.textContent = "Enter a name and a valid email address.";
+    status.classList.add("is-error");
+    return;
+  }
+  saveButton.disabled = true;
+  try {
+    const user = await window.CareerFitService.updateProfile({
+      name: name.value.trim(),
+      email: email.value.trim()
+    });
+    name.value = user.name;
+    email.value = user.email;
+    name.disabled = true;
+    email.disabled = true;
+    form.querySelector("[data-edit-profile]").hidden = false;
+    saveButton.hidden = true;
+    status.textContent = "Profile updated.";
+  } catch (error) {
+    displayError(status, error, "Profile was not updated.");
+  } finally {
+    saveButton.disabled = false;
+  }
+}
+
+async function submitPasswordChange(form) {
+  const currentPassword = form.querySelector("#current-password");
+  const newPassword = form.querySelector("#new-password");
+  const status = form.querySelector("[data-password-status]");
+  const submitButton = form.querySelector('button[type="submit"]');
+  status.textContent = "";
+  status.classList.remove("is-error");
+  if (!currentPassword.value || newPassword.value.length < 8) {
+    status.textContent = "Enter your current password and a new password with at least 8 characters.";
+    status.classList.add("is-error");
+    return;
+  }
+  submitButton.disabled = true;
+  try {
+    await window.CareerFitService.changePassword({
+      currentPassword: currentPassword.value,
+      newPassword: newPassword.value
+    });
+    form.reset();
+    status.textContent = "Password updated. Other active sessions have been signed out.";
+  } catch (error) {
+    displayError(status, error, "Password was not updated.");
+  } finally {
+    submitButton.disabled = false;
+  }
+}
 
 async function submitResume(action) {
   const title = pageContent.querySelector("#resume-title");
@@ -970,7 +1017,11 @@ async function submitResume(action) {
     return;
   }
 
-  const payload = { title: trimmedTitle, content };
+  const skills = pageContent.querySelector("#resume-skills").value
+    .split(",")
+    .map((skill) => skill.trim())
+    .filter(Boolean);
+  const payload = { title: trimmedTitle, content, skills };
   if (resumeDraft && resumeDraft.id) {
     payload.id = resumeDraft.id;
   }
@@ -984,7 +1035,7 @@ async function submitResume(action) {
         throw new TypeError("The save service did not return a saved resume.");
       }
       resumeDraft = { ...payload, ...saved };
-      status.textContent = "Resume saved to temporary server memory.";
+      status.textContent = "Resume saved to your CareerFit database.";
     } else {
       const result = await window.CareerFitService.analyzeResume(payload);
       showResults(resultContainer, result && result.results ? result.results : result, [
@@ -1012,7 +1063,6 @@ async function submitMatch(form) {
     const status = form.querySelector("[data-match-status]");
     const resultContainer = pageContent.querySelector("[data-match-results]");
     const emptyState = pageContent.querySelector("[data-match-empty]");
-    currentMatchReport = null;
     resumeError.textContent = resume.value ? "" : "Select a saved resume first.";
     descriptionError.textContent = jobDescription.value.trim() ? "" : "Enter a job description.";
     status.classList.remove("is-error");
@@ -1043,13 +1093,16 @@ async function submitMatch(form) {
           resumeId: selectedResume.id,
           jobTitle: jobTitle.value.trim(),
           companyName: form.querySelector("#company-name").value.trim(),
-          jobDescription: jobDescription.value
+            jobDescription: jobDescription.value,
+            requiredSkills: form.querySelector("#required-skills").value
+              .split(",")
+              .map((skill) => skill.trim())
+              .filter(Boolean)
         });
-        currentMatchReport = result;
         renderMatchingResults(resultContainer, result && result.results ? result.results : result);
         resultContainer.hidden = false;
         emptyState.hidden = true;
-        status.textContent = "Comparison results received.";
+        status.textContent = "Comparison complete. Report saved to your CareerFit database.";
       } catch (error) {
         emptyState.textContent = "Your matching results will appear here after comparison.";
         displayError(status, error, "Comparison was not completed.");
@@ -1281,7 +1334,7 @@ function renderMatchingResults(container, result) {
 
   const actions = document.createElement("div");
   actions.className = "match-result-actions";
-  actions.innerHTML = '<button class="button" type="button" data-save-match-report>Save Report</button>' +
+  actions.innerHTML = '<button class="button" type="button" disabled>Report Saved</button>' +
     '<a class="button button-secondary" href="#match-history">View Match History</a>' +
     '<button class="button button-secondary" type="button" data-compare-another>Compare Another Job</button>';
   const actionStatus = document.createElement("p");

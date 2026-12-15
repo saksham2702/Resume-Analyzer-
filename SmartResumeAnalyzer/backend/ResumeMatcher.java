@@ -22,6 +22,7 @@ public class ResumeMatcher {
         double percentage = requiredSkills.isEmpty()
                 ? 0.0
                 : matchedSkills.size() * 100.0 / requiredSkills.size();
+        percentage = Math.round(percentage * 100.0) / 100.0;
         return new MatchReport(resume.getOwnerEmail(), resume.getFullName(), job.getTitle(),
                 percentage, matchedSkills, missingSkills);
     }

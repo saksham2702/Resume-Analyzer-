@@ -3,7 +3,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.UUID;
 
-public class Resume {
+public final class Resume {
     private final String id;
     private final String ownerEmail;
     private String fullName;
@@ -35,10 +35,11 @@ public class Resume {
         this.ownerEmail = ownerEmail.trim().toLowerCase(Locale.ROOT);
         this.skills = new HashSet<>();
         this.createdAt = createdAt == null ? Instant.now().toString() : createdAt;
-        this.updatedAt = updatedAt == null ? this.createdAt : updatedAt;
+        String storedUpdatedAt = updatedAt == null ? this.createdAt : updatedAt;
         setFullName(title);
         setContent(content);
         setSkills(skills);
+        this.updatedAt = storedUpdatedAt;
         setAnalysisCount(analysisCount);
         this.analyzedAt = analyzedAt;
     }
